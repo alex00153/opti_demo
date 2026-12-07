@@ -29,6 +29,18 @@ module tb;
     addb = 64'd0;
     #10;
     rst_n = 1'b1;
+    // Directed 64-bit full carry-chain propagation, stall (i_en=0), and mid-run async reset
+    adda = 64'hFFFFFFFF_FFFFFFFF; addb = 64'h00000000_00000001; i_en = 1'b1;
+    #5; clk = 1'b1; #5; clk = 1'b0;
+    adda = 64'hFFFFFFFF_FFFFFFFF; addb = 64'hFFFFFFFF_FFFFFFFF; i_en = 1'b1;
+    #5; clk = 1'b1; #5; clk = 1'b0;
+    for (k = 0; k < 5; k = k + 1) begin
+      adda = 64'h12345678_9ABCDEF0 ^ k;
+      addb = 64'h0F0F0F0F_F0F0F0F0;
+      i_en = 1'b0;
+      #5; clk = 1'b1; #5; clk = 1'b0;
+    end
+    #2; rst_n = 1'b0; #3; rst_n = 1'b1;
     for (k = 0; k < 200; k = k + 1) begin
       rnd = (rnd * 1103515245 + 12345) & 32'hFFFFFFFF;
       adda[31:0] = rnd;

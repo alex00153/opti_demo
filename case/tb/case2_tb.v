@@ -29,6 +29,23 @@ module tb;
     round_sticky_bits_i = 2'd0;
     rnd_mode_i = 3'd0;
     effective_subtraction_i = 1'b0;
+    // Directed corner cases: exact_zero_o (with FRM_RDN sign_o) & carry-out/tie-to-even
+    for (k = 0; k < 20; k = k + 1) begin
+      abs_value_i = 24'd0;
+      round_sticky_bits_i = 2'b00;
+      rnd_mode_i = k % 5;
+      sign_i = k[0];
+      effective_subtraction_i = k[1];
+      #10;
+    end
+    for (k = 0; k < 20; k = k + 1) begin
+      abs_value_i = (k < 10) ? 24'hFFFFFF : (k[0] ? 24'h000001 : 24'h000002);
+      round_sticky_bits_i = k[1:0];
+      rnd_mode_i = k % 5;
+      sign_i = k[2];
+      effective_subtraction_i = k[3];
+      #10;
+    end
     for (k = 0; k < 2000; k = k + 1) begin
       rnd = (rnd * 1103515245 + 12345) & 32'hFFFFFFFF;
       abs_value_i = rnd[23:0];

@@ -172,7 +172,7 @@ if [ "$EQUIV_ENABLE" = "1" ] && [ "$EQUIV_TB" = "file" ] && [ -z "$TB_FILE" ]; t
 fi
 
 [ -n "$YOSYS_BIN" ] || { err "$(fill "$UI_TOOLS_UNSET" "key=YOSYS_BIN")"; exit 1; }
-[ -x "$YOSYS_BIN" ] || { err "$(fill "$UI_DEMO_YOSYS_MISSING" "path=$YOSYS_BIN")"; exit 1; }
+[ -x "$YOSYS_BIN" ] || command -v "$YOSYS_BIN" >/dev/null 2>&1 || { err "$(fill "$UI_DEMO_YOSYS_MISSING" "path=$YOSYS_BIN")"; exit 1; }
 [ -n "$LIB_FILE" ]  || { err "$(fill "$UI_TOOLS_UNSET" "key=LIB_FILE")"; exit 1; }
 [ -f "$LIB_FILE" ]  || { err "$(fill "$UI_DEMO_LIBERTY_MISSING" "path=$LIB_FILE")"; exit 1; }
 [ -f "$PROMPT_FILE" ] || { err "$(fill "$UI_DEMO_PROMPT_MISSING" "path=$PROMPT_FILE")"; exit 1; }
@@ -184,26 +184,121 @@ LLM_NOT_IMPLEMENTED_EXIT="$(python3 -c 'import llm_agent; print(llm_agent.NOT_IM
 log "$(fill "$UI_DEMO_TOOLS_INFO" "yosys=$YOSYS_BIN" "liberty=$LIB_FILE")"
 log "$(fill "$UI_DEMO_CASE_INFO" "baseline=$BASELINE" "top=$TOP" "outdir=$OUTDIR")"
 
-gen_ys() {  # $1 = verilog 文件 -> 输出 yosys 脚本
-  printf 'read_verilog -sv %s; read_liberty -lib %s; hierarchy -top %s; proc; opt; techmap; opt; abc -liberty %s; stat -liberty %s; ltp' \
-    "$1" "$LIB_FILE" "$TOP" "$LIB_FILE" "$LIB_FILE"
+gen_ys() {  # $1=verilog文件 $2=area.json $3=mapped.json -> 输出 yosys 脚本
+  cat <<EOF
+read_verilog -sv "$1"
+hierarchy -check -top $TOP
+synth -flatten -top $TOP -noabc
+check -assert
+dfflibmap -liberty "$LIB_FILE"
+abc -liberty "$LIB_FILE"
+clean
+read_liberty -lib "$LIB_FILE"
+tee -o "$2" stat -json -liberty "$LIB_FILE" $TOP
+stat -liberty "$LIB_FILE" $TOP
+write_json "$3"
+EOF
 }
-extract_area()  { grep -oE "Chip area for module '[^']*': [0-9.]+" "$1" | tail -1 | grep -oE '[0-9.]+$' || true; }
+extract_area()  { grep -oE "Chip area for (top )?module '[^']*': [0-9.]+" "$1" | tail -1 | grep -oE '[0-9.]+$' || true; }
 extract_depth() { grep -oE '\(length=[0-9]+\)' "$1" | tail -1 | grep -oE '[0-9]+' || true; }
 
 score_design() {  # $1=verilog文件 $2=标签 -> 回显 "面积 深度"
   local f="$1"
   local tag="$2"
+  local ys="$WORK_DIR/score_${tag}.ys"
   local log="$WORK_DIR/score_${tag}.log"
-  if ! "$YOSYS_BIN" -p "$(gen_ys "$f")" > "$log" 2>&1; then
+  local area_json="$WORK_DIR/area_${tag}.json"
+  local mapped_json="$WORK_DIR/mapped_${tag}.json"
+  gen_ys "$f" "$area_json" "$mapped_json" > "$ys"
+  if ! "$YOSYS_BIN" -s "$ys" > "$log" 2>&1; then
     err "$(fill "$UI_DEMO_YOSYS_FAIL" "tag=$tag" "log=$log")"; return 1
   fi
-  printf '%s %s\n' "$(extract_area "$log")" "$(extract_depth "$log")"
+  python3 - "$TOP" "$LIB_FILE" "$area_json" "$mapped_json" "$log" <<'PY'
+import json
+import re
+import sys
+from collections import defaultdict, deque
+
+top, lib_path, area_path, mapped_path, log_path = sys.argv[1:6]
+
+cells_is_seq = {}
+current = None
+with open(lib_path, encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        m = re.match(r'\s*cell\s*\(\s*"?([\w.$-]+)"?\s*\)', line)
+        if m:
+            current = m.group(1)
+            cells_is_seq[current] = False
+        elif current and re.match(r"\s*(?:ff|latch)(?:_bank)?\s*\(", line):
+            cells_is_seq[current] = True
+
+with open(mapped_path, encoding="utf-8") as fh:
+    mapped = json.load(fh)
+mod = mapped["modules"][top]
+
+comb = {}
+drivers = {}
+for cname, cell in mod.get("cells", {}).items():
+    kind = cell["type"]
+    if kind == "$scopeinfo":
+        continue
+    if kind not in cells_is_seq:
+        raise SystemExit(f"Unmapped cell {kind!r} in {mapped_path}")
+    if cells_is_seq[kind]:
+        continue
+    inputs = set()
+    for port, bits in cell["connections"].items():
+        direction = cell["port_directions"][port]
+        if direction == "output":
+            for b in bits:
+                if isinstance(b, int):
+                    drivers[b] = cname
+        elif direction == "input":
+            inputs.update(b for b in bits if isinstance(b, int))
+    comb[cname] = inputs
+
+users = defaultdict(list)
+incoming = {}
+for cname, inputs in comb.items():
+    sources = {drivers[b] for b in inputs if b in drivers}
+    incoming[cname] = len(sources)
+    for src in sources:
+        users[src].append(cname)
+
+queue = deque(c for c in comb if incoming[c] == 0)
+levels = dict.fromkeys(comb, 1)
+visited = 0
+while queue:
+    c = queue.popleft()
+    visited += 1
+    for nxt in users[c]:
+        if levels[c] + 1 > levels[nxt]:
+            levels[nxt] = levels[c] + 1
+        incoming[nxt] -= 1
+        if incoming[nxt] == 0:
+            queue.append(nxt)
+if visited != len(comb):
+    raise SystemExit("Combinational loop detected in mapped circuit")
+depth = max(levels.values(), default=0)
+
+with open(area_path, encoding="utf-8") as fh:
+    stats = json.load(fh)
+mods = stats.get("modules", {})
+mod_stat = mods.get("\\" + top) or mods.get(top) or {}
+area = mod_stat.get("area")
+if area is None:
+    if all(c["type"] == "$scopeinfo" for c in mod.get("cells", {}).values()):
+        area = 0.0
+    else:
+        raise SystemExit(f"Mapped area missing in {area_path} (see {log_path})")
+print(f"{float(area):.3f} {depth}")
+PY
 }
 
 # ---- 1. 基线评分 ---------------------------------------------------------
 log "$(fill "$UI_DEMO_STEP" "n=1" "total=5" "title=$UI_DEMO_STEP1_TITLE")"
-read -r BASE_AREA BASE_DEPTH < <(score_design "$BASELINE" baseline)
+BASE_METRICS="$(score_design "$BASELINE" baseline)"
+read -r BASE_AREA BASE_DEPTH <<< "$BASE_METRICS"
 log "$(fill "$UI_DEMO_BASELINE_RESULT" "area=$BASE_AREA" "depth=$BASE_DEPTH")"
 
 # ---- 2. LLM 生成优化 RTL（调用 llm_agent.py）-----------------------------
@@ -245,7 +340,8 @@ fi
 
 # ---- 4. 优化评分 ---------------------------------------------------------
 log "$(fill "$UI_DEMO_STEP" "n=4" "total=5" "title=$UI_DEMO_STEP4_TITLE")"
-read -r OPT_AREA OPT_DEPTH < <(score_design "$OPTIMIZED" optimized)
+OPT_METRICS="$(score_design "$OPTIMIZED" optimized)"
+read -r OPT_AREA OPT_DEPTH <<< "$OPT_METRICS"
 log "$(fill "$UI_DEMO_OPT_RESULT" "area=$OPT_AREA" "depth=$OPT_DEPTH")"
 
 # ---- 5. 汇总报告 ---------------------------------------------------------

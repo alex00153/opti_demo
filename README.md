@@ -162,9 +162,11 @@ YOSYS_BIN=$(sed -n 's/^YOSYS_BIN=//p' tools.env)
 LIB_FILE=$(sed -n 's/^LIB_FILE=//p' tools.env)
 
 "$YOSYS_BIN" -p "read_verilog -sv case/case1/rtl.v; \
+                synth -flatten -top barrel_shifter -noabc; \
+                dfflibmap -liberty $LIB_FILE; \
+                abc -liberty $LIB_FILE; clean; \
                 read_liberty -lib $LIB_FILE; \
-                hierarchy -top barrel_shifter; proc; opt; techmap; opt; \
-                abc -liberty $LIB_FILE; stat -liberty $LIB_FILE; ltp" 2>&1 \
+                stat -liberty $LIB_FILE barrel_shifter; ltp barrel_shifter" 2>&1 \
   | grep -E "Chip area|Longest topological path"
 ```
 若正常打印出 `Chip area` 与 `Longest topological path`，即可运行 `./run_demo.sh`。
