@@ -25,6 +25,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -71,17 +72,27 @@ AUTO_STIM_SEED = 0xDEADBEEF
 # ---------------------------------------------------------------------------
 def yosys_ports(rtl: str, top: str, yosys_bin: str = YOSYS_BIN) -> dict:
     """用 yosys write_json 提取顶层端口 -> {name: (direction, width)}。"""
+    rtl_abs = os.path.abspath(rtl)
+    rtl_dir = os.path.dirname(rtl_abs).replace("\\", "/")
     with tempfile.TemporaryDirectory() as td:
+        local_rtl = os.path.join(td, "design.v")
+        shutil.copyfile(rtl_abs, local_rtl)
         jf = os.path.join(td, "netlist.json")
-        script = (
-            f"read_verilog -sv {rtl}; hierarchy -top {top}; proc; "
-            f"write_json {jf}"
-        )
-        p = subprocess.run([yosys_bin, "-q", "-p", script],
-                           capture_output=True, text=True)
+        ys = os.path.join(td, "ports.ys")
+        with open(ys, "w", encoding="utf-8") as fh:
+            fh.write(
+                f'read_verilog -sv -I"{rtl_dir}" "design.v"\n'
+                f"hierarchy -top {top}\n"
+                f"proc\n"
+                f'write_json "netlist.json"\n'
+            )
+        p = subprocess.run([yosys_bin, "-q", "-s", "ports.ys"],
+                           cwd=td, capture_output=True, text=True)
         if p.returncode != 0 or not os.path.isfile(jf):
-            fail(ui.get("equiv.err_yosys_ports"), err=p.stderr[-400:])
-        data = json.load(open(jf, encoding="utf-8"))
+            err_msg = (p.stderr or p.stdout)[-400:]
+            fail(ui.get("equiv.err_yosys_ports"), err=err_msg)
+        with open(jf, encoding="utf-8") as fh:
+            data = json.load(fh)
     mod = data.get("modules", {}).get(top)
     if not mod:
         fail(ui.get("equiv.err_no_top"), top=top)
@@ -137,7 +148,12 @@ def run_sim(tb: str, rtl: str, vcd: str, workdir: str, label: str):
     """编译并运行一组 (tb + rtl)，返回 (ok, vcd路径, 日志)。"""
     vvp = os.path.join(workdir, f"sim_{label}.vvp")
     inc = os.path.join(workdir, f"inc_{label}.log")
-    cmd_cc = [IVERILOG_BIN, "-g2012", f"-DVCD_PATH=\"{vcd}\"", "-o", vvp, tb, rtl]
+    vcd_abs = os.path.abspath(vcd)
+    wd_abs = os.path.abspath(workdir)
+    vcd_arg = (os.path.basename(vcd_abs)
+               if os.path.dirname(vcd_abs) == wd_abs
+               else vcd_abs.replace("\\", "/"))
+    cmd_cc = [IVERILOG_BIN, "-g2012", f'-DVCD_PATH="{vcd_arg}"', "-o", vvp, tb, rtl]
     p1 = subprocess.run(cmd_cc, capture_output=True, text=True)
     log = p1.stdout + p1.stderr
     if p1.returncode != 0:
@@ -145,7 +161,8 @@ def run_sim(tb: str, rtl: str, vcd: str, workdir: str, label: str):
     p2 = subprocess.run([VVP_BIN, vvp], capture_output=True, text=True, cwd=workdir)
     log += p2.stdout + p2.stderr
     # 把编译/仿真日志落盘，便于排查
-    open(inc, "w", encoding="utf-8").write(log)
+    with open(inc, "w", encoding="utf-8") as fh:
+        fh.write(log)
     if p2.returncode != 0:
         return False, vcd, ui.fill(ui.get("equiv.err_vvp"), log=log[-600:])
     if not os.path.isfile(vcd):
@@ -156,107 +173,167 @@ def run_sim(tb: str, rtl: str, vcd: str, workdir: str, label: str):
 # ---------------------------------------------------------------------------
 # 3) VCD 解析与波形比对
 # ---------------------------------------------------------------------------
+class VCDTrace(dict):
+    end_time = 0
+
+
 def parse_vcd(path: str) -> dict:
     """解析 VCD，返回 {signal_name: [(time, normalized_value), ...]}。
 
-    优先采用 dut 作用域内的信号；若 testbench 把实例起了不含 "dut" 的名字，
-    则退化为接受全部信号（按名字合并）。
+    精确按 DUT 实例作用域提取，保留同标识符多信号别名，并按位宽补齐 4 态前缀。
     """
-    decl = {}         # code -> (name, width, in_dut)
-    events = {}       # code -> [(t, val)]
+    aliases = {}      # code -> [(scope_tuple, name), ...]
+    widths = {}       # code -> int width
+    events = {}       # code -> [(t, raw_bits)]
     scope = []
+    definitions = True
     t = 0
     with open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
+        for raw in fh:
+            line = raw.strip()
             if not line:
                 continue
-            if line.startswith("$scope"):
+            if definitions:
                 parts = line.split()
-                scope.append(parts[2] if len(parts) > 2 else "")
-            elif line.startswith("$upscope"):
-                if scope:
-                    scope.pop()
-            elif line.startswith("$var"):
-                parts = line.split()
-                # $var <type> <width> <code> <ref> [$end]
-                if len(parts) >= 5:
-                    in_dut = bool(scope) and "dut" in scope[-1].lower()
-                    decl.setdefault(parts[3], (parts[4], int(parts[2]), in_dut))
-            elif line.startswith("$enddefinitions"):
-                pass
-            elif line.startswith("#"):
+                if line.startswith("$scope"):
+                    scope.append(parts[2] if len(parts) > 2 else "")
+                elif line.startswith("$upscope"):
+                    if scope:
+                        scope.pop()
+                elif line.startswith("$var"):
+                    # $var <type> <width> <code> <ref> [<range>] $end
+                    if len(parts) >= 5:
+                        width, code, name = int(parts[2]), parts[3], parts[4]
+                        widths[code] = width
+                        aliases.setdefault(code, []).append((tuple(scope), name))
+                elif line.startswith("$enddefinitions"):
+                    definitions = False
+                continue
+            if line.startswith("#"):
                 try:
                     t = int(line[1:])
                 except ValueError:
                     pass
-            else:
-                c = line[0]
-                if c in "bB":
-                    sp = line.find(" ")
-                    if sp > 0:
-                        code = line[sp + 1:].strip()
-                        events.setdefault(code, []).append((t, _norm(line[1:sp], None)))
-                elif c in "01xzXZ":
-                    code = line[1:].strip()
-                    events.setdefault(code, []).append((t, _norm(c, None)))
-    out, fallback = {}, {}
-    for code, (name, _w, in_dut) in decl.items():
-        if code in events:
-            (out if in_dut else fallback).setdefault(name, events[code])
+            elif line[0] == "$":
+                continue
+            elif line[0] in "bB":
+                parts = line[1:].split(None, 1)
+                if len(parts) == 2:
+                    bits, code = parts[0], parts[1].strip()
+                    if code in widths:
+                        events.setdefault(code, []).append((t, _norm(bits, widths[code])))
+            elif line[0] in "01xzXZ":
+                code = line[1:].strip()
+                if code in widths:
+                    events.setdefault(code, []).append((t, _norm(line[0], widths[code])))
+
+    all_scopes = {sc for entries in aliases.values() for sc, _ in entries if sc}
+    exact = [sc for sc in all_scopes if sc[-1].lower() in ("dut", "dut_i")]
+    if exact:
+        min_len = min(len(sc) for sc in exact)
+        dut_scopes = {sc for sc in exact if len(sc) == min_len}
+    else:
+        dut_scopes = set()
+    if not dut_scopes:
+        named = [sc for sc in all_scopes if "dut" in sc[-1].lower()]
+        if named:
+            min_len = min(len(sc) for sc in named)
+            dut_scopes = {sc for sc in named if len(sc) == min_len}
+    if not dut_scopes:
+        dut_scopes = {sc for sc in all_scopes if len(sc) == 2} or all_scopes
+
+    out = VCDTrace()
+    out.end_time = t
+    fallback = {}
+    for code, entries in aliases.items():
+        ev = events.get(code)
+        if not ev:
+            continue
+        for sc, name in entries:
+            target = out if sc in dut_scopes else fallback
+            target.setdefault(name, ev)
     for name, ev in fallback.items():
         out.setdefault(name, ev)
     return out
 
 
-def _norm(val: str, meta) -> str:
-    """把 VCD 值归一化（去掉二进制前导零），便于跨仿真比较。"""
+def _norm(val: str, width) -> str:
+    """把 VCD 值按位宽归一化并保留 4 态（0/1/x/z）左扩展语义。"""
     v = val.lower()
-    if len(v) == 1 and v in "01xz":
-        return v
-    bits = v[1:] if v[:1] == "b" else v
-    return bits.lstrip("0") or "0"
+    bits = v[1:] if len(v) > 1 and v[0] == "b" else v
+    if width is None:
+        return bits
+    fill = bits[0] if bits and bits[0] in "xz" else "0"
+    return bits.rjust(width, fill)
 
 
 def compare_vcd(gold: dict, opt: dict, out_names: list):
-    """按输出端口逐时刻比对波形，返回 (pass, 详情)。"""
+    """按输出端口在并集时间戳上逐时刻对齐采样比对波形，返回 (pass, 详情)。"""
     details = []
+    if (isinstance(gold, VCDTrace) and isinstance(opt, VCDTrace)
+            and (gold.end_time <= 0 or gold.end_time != opt.end_time)):
+        return False, [f"仿真结束时刻异常或不一致 (gold={gold.end_time}, opt={opt.end_time})"]
     ok = True
     for name in out_names:
         ge = gold.get(name)
         oe = opt.get(name)
-        if ge is None or oe is None:
+        if not ge or not oe:
             ok = False
             details.append(ui.fill(ui.get("equiv.detail_missing"), name=name,
                                    g=ui.get("equiv.has") if ge else ui.get("equiv.none"),
                                    o=ui.get("equiv.has") if oe else ui.get("equiv.none")))
             continue
-        if ge == oe:
-            details.append(ui.fill(ui.get("equiv.detail_match"), name=name, n=len(ge)))
-            continue
-        ok = False
-        # 找首个差异时刻
-        for i in range(max(len(ge), len(oe))):
-            g = ge[i] if i < len(ge) else None
-            o = oe[i] if i < len(oe) else None
-            if g != o:
+        timestamps = sorted({t for t, _ in ge} | {t for t, _ in oe})
+        gi = oi = 0
+        gval = oval = None
+        observed = False
+        matched = True
+        for t in timestamps:
+            while gi < len(ge) and ge[gi][0] <= t:
+                gval = ge[gi][1]
+                gi += 1
+            while oi < len(oe) and oe[oi][0] <= t:
+                oval = oe[oi][1]
+                oi += 1
+            if gval != oval:
+                ok = False
+                matched = False
                 details.append(ui.fill(ui.get("equiv.detail_diff"), name=name,
-                                       t=g[0] if g else (o[0] if o else "?"), g=g, o=o))
+                                       t=t, g=(t, gval), o=(t, oval)))
                 break
+            if gval is not None and any(b in "01" for b in gval):
+                observed = True
+        if matched and not observed:
+            ok = False
+            details.append(f"端口 {name}: 仿真全程未产生确定态 (0/1)")
+        elif matched:
+            details.append(ui.fill(ui.get("equiv.detail_match"), name=name, n=len(timestamps)))
     return ok, details
 
 
 # ---------------------------------------------------------------------------
 # 4) 内置确定性激励 testbench（LLM 失败时的降级路径）
 # ---------------------------------------------------------------------------
+def _is_active_low_rst(name: str) -> bool:
+    low = name.lower()
+    return low.endswith(("_n", "_b", "_l")) or "rstn" in low or "resetn" in low
+
+
 def gen_auto_tb(ports: dict, top: str) -> str:
-    """内置确定性激励：组合逻辑随机遍历；带 clk 则产生时钟、可选复位。"""
+    """内置确定性激励：组合逻辑随机遍历；带 clk 则产生时钟、按极性复位。"""
     ins = [(n, w) for n, (d, w) in ports.items() if d in ("input", "inout")]
     outs = [n for n, (d, _w) in ports.items() if d in ("output", "inout")]
     if not outs:
         fail(ui.get("equiv.err_no_output"))
-    clk = next((n for n, _w in ins if n.lower() in ("clk", "clock")), None)
+    clk = next(
+        (n for n, _w in ins
+         if n.lower() in ("clk", "clock")
+         or n.lower().startswith(("clk_", "clock_"))
+         or n.lower().endswith(("_clk", "_clock"))),
+        None,
+    )
     rst = [n for n, _w in ins if n.lower().startswith(("rst", "reset"))]
+    ens = [n for n, w in ins if w == 1 and n.lower() in ("en", "enable", "ce", "clk_en", "clken")]
 
     L = ["`timescale 1ps/1ps", "module tb;"]
     for n, w in ins:
@@ -271,21 +348,28 @@ def gen_auto_tb(ports: dict, top: str) -> str:
     L.append("    $dumpfile(`VCD_PATH);")
     L.append(f"    rnd = 32'h{AUTO_STIM_SEED:08X};")
     for n, _w in ins:
-        if n != clk:
-            L.append(f"    {n} = 0;")
-    for n in rst:
+        L.append(f"    {n} = 0;")
+    for n in ens:
         L.append(f"    {n} = 1;")
+    for n in rst:
+        L.append(f"    {n} = {'0' if _is_active_low_rst(n) else '1'};")
     # 先复位/稳定，再开始记录波形（避免复位期间的 x/毛刺造成误判）
     L.append("    #20;")
     for n in rst:
-        L.append(f"    {n} = 0;")
+        L.append(f"    {n} = {'1' if _is_active_low_rst(n) else '0'};")
     L.append("    $dumpvars(1, dut_i);")
     L.append(f"    for (k = 0; k < {AUTO_STIM_STEPS}; k = k + 1) begin")
     for n, w in ins:
         if n == clk or n in rst:
             continue
-        L.append("      rnd = (rnd * 1103515245 + 12345) & 32'hFFFFFFFF;")
-        L.append(f"      {n} = rnd[{w-1}:0];")
+        if w <= 32:
+            L.append("      rnd = (rnd * 1103515245 + 12345) & 32'hFFFFFFFF;")
+            L.append(f"      {n} = rnd[{w-1}:0];")
+        else:
+            for offset in range(0, w, 32):
+                chunk = min(32, w - offset)
+                L.append("      rnd = (rnd * 1103515245 + 12345) & 32'hFFFFFFFF;")
+                L.append(f"      {n}[{offset}+:{chunk}] = rnd[{chunk-1}:0];")
     L.append("      #10;")
     L.append("    end")
     L.append("    $finish;")

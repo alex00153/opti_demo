@@ -76,7 +76,7 @@
     "table_header": "| 指标 | 基线 | 优化后 | 变化 |",
     "table_sep": "|---|---|---|---|",
     "row_area": "| 面积 (µm²) | {base} | {opt} | {delta} |",
-    "row_depth": "| 逻辑深度 (ltp, 越小越快) | {base} | {opt} | {delta} |",
+    "row_depth": "| 逻辑深度 (单周期组合深度, 越小越快) | {base} | {opt} | {delta} |",
     "row_equiv": "| 等价性 (仿真+波形) | — | — | {equiv} |",
     "section_conclusion": "## 结论",
     "skip_warning": "- ⚠️ **未验证功能等价**（等价性检查已关闭）：仅比较面积/时序，接受与否不代表功能正确。",
@@ -92,7 +92,7 @@
     "reason_equiv": "等价性未通过（不可接受）",
     "reason_area": "面积未下降",
     "reason_depth": "逻辑深度恶化",
-    "note_ltp": "- 说明：无 OpenSTA，主频用 yosys `ltp` 最长拓扑路径深度作为代理。",
+    "note_ltp": "- 说明：无 OpenSTA，主频用综合映射后在触发器边界截断的单周期最长组合路径深度作为代理。",
     "equiv_note": "- 等价性验证：激励 testbench -> iverilog 仿真 -> VCD 波形逐时刻比对（testbench 实际来源: {src}），详情见 `{eqlog}`。",
     "raw_note": "（LLM 原始响应见 `{resp}`）"
   },

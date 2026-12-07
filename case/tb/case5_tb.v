@@ -26,6 +26,18 @@ module tb;
     valid_in = 1'b0;
     #10;
     rst_n = 1'b1;
+    // Directed burst (max sum 4*255), valid_in=0 idle gaps, and mid-run async reset
+    for (k = 0; k < 4; k = k + 1) begin
+      data_in = 8'hFF;
+      valid_in = 1'b1;
+      #5; clk = 1'b1; #5; clk = 1'b0;
+    end
+    for (k = 0; k < 3; k = k + 1) begin
+      data_in = 8'd10 + k[7:0];
+      valid_in = 1'b0;
+      #5; clk = 1'b1; #5; clk = 1'b0;
+    end
+    #2; rst_n = 1'b0; #3; rst_n = 1'b1;
     for (k = 0; k < 800; k = k + 1) begin
       rnd = (rnd * 1103515245 + 12345) & 32'hFFFFFFFF;
       data_in = rnd[7:0];
